@@ -31,12 +31,21 @@ ingest:
     where: "Melbourne"
     results_per_page: 50
     max_pages: 2
+    # More searches beyond Melbourne. A blank `where` covers all of Australia.
+    extra_searches:
+      - what: "graduate mechanical OR graduate engineer OR mechatronics"
+        where: ""
   jobspy:
     site_names: [indeed, linkedin]
     search_term: "graduate mechanical OR graduate engineer OR mechatronics OR robotics OR automation engineer OR industrial design OR product design"
     location: "Melbourne, Australia"
-    results_wanted: 30
+    # Per term, per site. Each term is its own search, so one busy term can't
+    # crowd out the rest. LinkedIn takes about 50 seconds per term.
+    results_wanted: 20
     hours_old: 72
+    extra_searches:
+      - search_term: "graduate mechanical OR graduate engineer"
+        location: "Australia"
 
 letters:
   # Your full name: written into each .docx's Author / Last modified by fields

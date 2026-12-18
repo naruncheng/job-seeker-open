@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from pathlib import Path
 
 import click
@@ -18,6 +19,7 @@ from jobs.letters.style_guide import run_style_guide
 from jobs.logging_utils import configure_logging, stage
 from jobs.normalize.dedupe import add_manual_job
 from jobs.pipeline import ingest_and_store, score_and_log
+from jobs.sync import SyncError, sync_from_github
 
 logger = logging.getLogger("jobs.cli")
 
@@ -209,10 +211,10 @@ def letter(job_id: str, jd_file: Path | None) -> None:
         if letter_result.corrected_claims:
             click.echo(
                 f"Fact-check: corrected {letter_result.corrected_claims} claim(s) "
-                "that didn't match your resume."
+                "that your resume or the ad didn't support."
             )
         if letter_result.unverified_claims:
-            click.echo("Check these against your resume before sending:")
+            click.echo("Check these before sending:")
             for claim in letter_result.unverified_claims:
                 click.echo(f"  - {claim}")
         click.echo(f"Spend: ${letter_result.spend_usd:.4f}")
@@ -229,20 +231,78 @@ def letter(job_id: str, jd_file: Path | None) -> None:
 
 
 @main.command()
+def sync() -> None:
+    """Copy the nightly run's jobs and scores from GitHub into this PC's database."""
+    conn = get_connection()
+    migrate(conn)
+    try:
+        _sync(conn)
+    except SyncError as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        conn.close()
+
+
+def _sync(conn: sqlite3.Connection) -> None:
+    result = sync_from_github(conn)
+    click.echo(
+        f"Synced with GitHub: {result.new_count} new jobs, "
+        f"{result.newly_scored_count} existing ones now scored."
+    )
+
+
+@main.command()
 @click.option("--port", default=8765, show_default=True)
 @click.option("--no-browser", is_flag=True, help="Don't open a browser tab automatically.")
-def web(port: int, no_browser: bool) -> None:
+@click.option("--no-sync", is_flag=True, help="Don't fetch the nightly run's jobs first.")
+def web(port: int, no_browser: bool, no_sync: bool) -> None:
     """Open the local web UI (browse jobs, add jobs, write letters)."""
     import threading
     import webbrowser
 
     from jobs.web.app import create_app
+    from jobs.web.shortcut import already_running
 
     url = f"http://127.0.0.1:{port}/"
-    click.echo(f"Job Seeker UI at {url}  (Ctrl+C to stop)")
+
+    def is_open() -> bool:
+        if not already_running(url):
+            return False
+        click.echo(f"Job Seeker is already running at {url}")
+        if not no_browser:
+            webbrowser.open(url)
+        return True
+
+    if is_open():
+        return
+    if not no_sync:
+        conn = get_connection()
+        migrate(conn)
+        try:
+            _sync(conn)
+        except SyncError as exc:
+            click.echo(str(exc))  # the UI still works with what's already here
+        finally:
+            conn.close()
+
+    if is_open():  # started twice in quick succession: the other one got here first
+        return
+    click.echo(f"Job Seeker UI at {url}  (close this window or press Ctrl+C to stop)")
     if not no_browser:
         threading.Timer(1.0, webbrowser.open, args=[url]).start()
     create_app().run(host="127.0.0.1", port=port, debug=False, threaded=True)
+
+
+@main.command()
+def shortcut() -> None:
+    """Put a Job Seeker icon on the desktop that opens the web UI."""
+    from jobs.web.shortcut import ShortcutError, create_shortcut
+
+    try:
+        path = create_shortcut()
+    except ShortcutError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Created {path}. Double-click it to open Job Seeker.")
 
 
 @main.command()

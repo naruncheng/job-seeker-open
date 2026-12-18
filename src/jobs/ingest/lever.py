@@ -5,14 +5,11 @@ https://api.lever.co/v0/postings/{slug}?mode=json
 
 from __future__ import annotations
 
-import logging
 from datetime import UTC, datetime
 from typing import Any
 
 from jobs.ingest.base import FetchClient
 from jobs.ingest.schema import RawJob
-
-logger = logging.getLogger(__name__)
 
 BASE_URL = "https://api.lever.co/v0/postings"
 
@@ -22,9 +19,6 @@ def fetch(company_name: str, slug: str, client: FetchClient | None = None) -> li
     client = client or FetchClient()
     try:
         data = client.get_json(f"{BASE_URL}/{slug}", params={"mode": "json"})
-    except Exception:
-        logger.exception("lever: fetch failed for board %r", slug)
-        return []
     finally:
         if owns_client:
             client.close()

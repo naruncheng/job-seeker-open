@@ -29,29 +29,41 @@ cd path\to\job_seeker
 uv run jobs web                   # opens http://127.0.0.1:8765 in your browser; Ctrl+C to stop
 ```
 
-Click **Refresh jobs**, search for the job, open it, click **Write cover
-letter**, then **Copy text** or **Download .docx**. For a job the nightly
-search didn't find (LinkedIn post, company site), use **Add a job** and paste
-the ad text in. It only runs on your PC; nobody else can reach it.
+To open it without a terminal, run this once. It puts a **Job Seeker** icon on
+your desktop:
+
+```powershell
+uv run jobs shortcut
+```
+
+The icon opens a minimised window that runs the app; close that window to stop
+it. If you move the project folder, run the command again.
+
+It first copies the nightly run's jobs and scores from GitHub, so every job in
+the digest is there (paste a digest ID into the search box to jump to it).
+Work down **To review**: **Skip**, **Shortlist** or **Mark as applied**, and it
+moves to the next one. **Any time / This week / Today** limits any list to jobs
+found in the last 7 days or since midnight, and stays on while you sort.
+**Write cover letter** puts a draft beside the ad; edit
+it there, then **Copy** or **Download .docx**. For a job the nightly search
+didn't find (LinkedIn post, company site), use **Add a job** and paste the ad
+text in. It only runs on your PC; nobody else can reach it.
 
 Or the same thing from the command line:
 
 ```powershell
-uv run jobs ingest                # 1. pull the latest jobs into your local database (~40s)
+uv run jobs sync                  # 1. copy last night's jobs from GitHub (a few seconds)
 uv run jobs letter <job_id>       # 2. draft the cover letter (~1 min, ~10-25 cents)
 ```
 
 - **`<job_id>`** is the full 16-character `id` shown under each job in the
   digest (e.g. `ed2ca7223898797f`). Copy it exactly.
-- **Step 1 is needed** because the nightly run happens on GitHub's servers with
-  its own database; your PC only knows about a job once it has ingested it.
-  Skip it if you've already ingested since that job appeared.
 - **Adzuna jobs only give the first ~500 characters of the ad.** If the letter
   warns about that, copy the full ad from the listing into a text file and run
   `uv run jobs letter <job_id> --jd-file ad.txt` for a better letter.
 - The letter is written to `outputs\letters\Cover Letter <Company> <year>.docx`.
   **Read it and edit it** — it's a first draft in your style, and anything
-  listed under "Check these against your resume" needs a look. Then apply on
+  listed under "Check these before sending" needs a look. Then apply on
   the employer's own site yourself; nothing here ever submits for you.
 
 Occasionally: after editing `config\profile.md` or `config\settings.yaml`,
@@ -109,7 +121,9 @@ uv run jobs style-guide          # generate data/style_guide.md (once)
 uv run jobs style-guide --force  # regenerate it (backs up the old one first)
 uv run jobs letter <job_id>      # draft a cover letter for a job from the digest
 uv run jobs add --title T --company C --url U --clipboard   # save a job you found yourself
+uv run jobs sync                 # copy the nightly run's jobs and scores from GitHub
 uv run jobs web                  # local web UI over all of the above
+uv run jobs shortcut             # put an icon for the web UI on the desktop (once, Windows)
 uv run jobs stats                # print total jobs stored
 ```
 
@@ -123,16 +137,31 @@ Pass `-v` for debug-level logging: `uv run jobs -v ingest`.
 
 - **Adzuna** (AU aggregator API) — needs `ADZUNA_APP_ID`/`ADZUNA_APP_KEY`.
 - **jobspy** (LinkedIn/Indeed/Glassdoor, read-only, no login) — no
-  credentials needed, but scraping these sites is inherently flaky; a
-  failure here degrades to zero results rather than failing the run.
+  credentials needed. Each OR-separated term in `search_term` is its own
+  search, because a combined one is capped at a single list of results. That
+  takes about 6 minutes, nearly all of it LinkedIn. Scraping these sites is
+  flaky: whatever worked is kept.
 - **Greenhouse / Lever / Ashby** — public, no-auth JSON board APIs, driven
   entirely by `config/companies.yaml`. Add a company by adding a `- name:
   ..., ats: greenhouse|lever|ashby, slug: ...` entry — no code changes.
 
+Both Adzuna and jobspy also take `extra_searches`, each with its own location
+(used for graduate roles across the rest of Australia).
+
 SEEK and Workday are not yet implemented (see `DECISIONS.md`).
 
-Every source degrades independently: a dead source is logged and skipped,
-never fatal to the run.
+Every source degrades independently: a dead source never stops the run, and
+the digest footer names it with the reason (no API key, searches failed, or
+no results at all, which usually means blocked).
+
+## Sync between GitHub and your PC
+
+The nightly run ends by putting its `jobs.db` on a branch called `jobs-data`
+(always a single commit, so the repo doesn't grow). `jobs sync` fetches it
+with your normal git login and adds it to your local database; `jobs web` does
+that on start (`--no-sync` skips it) and from **Sync now**. It only adds: ads
+you pasted, scores made locally and your shortlist/applied/skipped marks are
+never overwritten, and those marks stay on your PC.
 
 ## Dedupe
 
@@ -142,7 +171,7 @@ just refreshes `last_seen_at`; it doesn't re-insert or re-notify.
 
 ## Scoring
 
-`jobs score` batches ~10 unscored jobs per LLM call (Claude Haiku 4.5),
+`jobs score` batches ~10 unscored jobs per LLM call (Claude Haiku 5.5) with the full ad text,
 reading `config/profile.md` fresh each run. Each job gets a `relevance`
 (0-10), `scope` (local/domestic/international), `industry`, `role_type`, a
 one-sentence `reason`, and `visa_flag`/`deadline` when relevant. Responses
@@ -155,7 +184,7 @@ this stage logs a warning and no-ops.
 
 Note: `$1` is a hard ceiling, not the expected spend. In steady state
 (scoring only newly-ingested jobs each night, with the profile+instructions
-prompt-cached) a typical night costs a few cents, not the full cap — the cap
+prompt-cached) a typical night costs about a cent, not the full cap — the cap
 only bites on a huge first backfill run or an unusually busy night.
 
 ## Digest
@@ -217,15 +246,16 @@ digest:
    meet made it in, any stock phrases from `letters.avoid_phrases` in
    `config/settings.yaml`, and any 7+ word runs copied from the ad. If
    something's off it does one revision, kept only if it's better.
-5. **Fact-checks the finished letter against your resume** and corrects
-   anything it doesn't support (a skill attached to the wrong project, a
-   changed detail). Anything still doubtful is printed as "Check these
-   against your resume before sending". It never invents experience,
+5. **Fact-checks the finished letter** against your resume, and what it says
+   about the employer against the ad and the employer's own website, then
+   corrects anything they don't support (a skill attached to the wrong
+   project, a changed detail). Anything still doubtful is printed as "Check
+   these before sending". It never invents experience,
    employers, tools, dates or numbers, and uncovered requirements are named
    honestly as things you're keen to develop.
 6. Writes `outputs/letters/Cover Letter <Company> <year>.docx` (plus a
-   `<job_id>.md` copy the web UI uses). Regenerating a job overwrites its own
-   file; a second job at the same company gets ` (2)` rather than
+   `<job_id>.md` copy the web UI uses). Regenerating or editing first copies
+   what's there to `outputs/letters/previous/`; a second job at the same company gets ` (2)` rather than
    overwriting. The .docx Author is `letters.author_name` from settings.
    Every letter also invites the reader to your portfolio
    (`letters.portfolio_url`, if set) just before the thank-you; if the draft
@@ -279,6 +309,8 @@ src/jobs/
   score/        LLM relevance scoring + classification (schema, budget guard, batching)
   digest/       grouping, Discord embeds, scored HTML email, orchestration
   letters/      file extraction, style guide, similarity search, letter generation
+  web/          the local web UI
+  sync.py       copies the nightly run's database from GitHub
   db.py  cli.py  config.py
 config/
   profile.md               your interest profile, read at runtime by the scorer
@@ -292,5 +324,5 @@ data/
   cache/           on-disk HTTP response cache for dev re-runs (gitignored)
   style_guide.md   generated once by `jobs style-guide`, then hand-tweaked (gitignored)
 outputs/
-  letters/         generated cover letters, .md + .docx (gitignored)
+  letters/         generated cover letters, .md + .docx; earlier versions in previous/ (gitignored)
 ```

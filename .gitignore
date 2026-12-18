@@ -12,6 +12,7 @@ build/
 data/jobs.db
 data/jobs.db-*
 data/style_guide.md
+data/style_guide.md.bak.*
 data/cache/
 outputs/letters/*
 !outputs/letters/.gitkeep

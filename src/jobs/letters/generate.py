@@ -13,6 +13,7 @@ import io
 import json
 import logging
 import re
+import shutil
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -44,8 +45,9 @@ logger = logging.getLogger(__name__)
 
 MODEL = "claude-sonnet-5"
 # Generous because Sonnet's thinking tokens count against these caps too; a
-# 2048 cap once cut a revised letter off mid-sentence.
-MAPPING_MAX_TOKENS = 8192
+# 2048 cap once cut a revised letter off mid-sentence, and 8192 cut off the
+# mapping JSON for a long ad. Kept under ~21k so non-streaming calls are allowed.
+MAPPING_MAX_TOKENS = 16384
 DRAFT_MAX_TOKENS = 8192
 LETTERS_DIR = OUTPUTS_DIR / "letters"
 
@@ -154,7 +156,9 @@ evidence (keeping any short key term the ad uses), or cut it.
 """
 
 FACTCHECK_SYSTEM = """\
-You check a cover letter against the candidate's resume before it is sent.
+You check a cover letter before it is sent. You get the candidate's resume,
+the job ad, sometimes text from the employer's website, and the letter.
+
 List every statement about the candidate that the resume does not support:
 - experience, tools, methods, numbers, dates or outcomes the resume doesn't
   mention;
@@ -162,17 +166,24 @@ List every statement about the candidate that the resume does not support:
   (e.g. a tool from the skills list described as used on a specific project);
 - a detail that was changed or made bigger (different requirements,
   "recurring" failures, larger scope, a different role or team size).
-Fine, don't list: interest or motivation, the portfolio link, the employer's details taken from
-the ad, and accurate rewording of resume content in the ad's vocabulary
-("resolved thermal and vibration issues" → "fault-finding").
+Only the resume counts here: the ad asking for something is not evidence that
+the candidate has it.
+
+Also list every factual statement about the employer, the role or the program
+that neither the ad nor the employer's website text supports (a project,
+location, product, value or program feature that isn't there).
+
+Fine, don't list: interest or motivation, the portfolio link, and accurate
+rewording of resume content in the ad's vocabulary ("resolved thermal and
+vibration issues" → "fault-finding").
 Quote the letter's exact text for each. Return an empty list if everything
 checks out."""
 
 FACTCHECK_FIX = """\
-A check against the resume found statements it doesn't support:
+A check against the resume and the job ad found statements they don't support:
 {claims}
-Correct each so it matches the resume exactly, or remove it. Change nothing
-else. Output only the corrected letter."""
+Correct each so it matches the resume (or, for the employer, the ad) exactly,
+or remove it. Change nothing else. Output only the corrected letter."""
 
 REVISE_WHEN_MISSED = 2
 
@@ -312,10 +323,22 @@ def _with_retry(call: Callable[[], T]) -> T | None:
     for attempt in (1, 2):
         try:
             return call()
+        except anthropic.AuthenticationError:
+            raise  # retrying can't fix a bad key; run_letter reports it plainly
         except (anthropic.APIError, ValidationError, ParsedOutputMissing, DraftCutOff) as exc:
             logger.warning("letters: attempt %d failed: %s", attempt, exc)
     logger.error("letters: gave up after retry")
     return None
+
+
+def _build_factcheck_message(
+    resume_text: str, jd_text: str, company_context: str | None, letter: str
+) -> str:
+    parts = [f"Resume:\n{resume_text}", f"Job ad:\n{jd_text}"]
+    if company_context:
+        parts.append(f"Employer's website:\n{company_context}")
+    parts.append(f"Letter to check:\n{letter}")
+    return "\n\n".join(parts)
 
 
 def _build_mapping_message(resume_text: str, jd_text: str, company_context: str | None) -> str:
@@ -417,7 +440,7 @@ def letter_filename(company: str, year: int) -> str:
 
 
 def docx_path_for(letters_dir: Path, job_id: str, company: str, year: int) -> Path:
-    """Reuses this job's previous filename (so regenerating overwrites its own
+    """Reuses this job's previous filename (so regenerating replaces its own
     letter); otherwise picks a free one, adding ' (2)' etc. rather than
     overwriting another job's letter to the same company."""
     index_path = letters_dir / _NAMES_INDEX
@@ -440,9 +463,58 @@ def docx_path_for(letters_dir: Path, job_id: str, company: str, year: int) -> Pa
     return letters_dir / name
 
 
+PREVIOUS_DIR = "previous"
+
+
+def _keep_previous(path: Path) -> None:
+    """Copies an existing file into letters/previous/ before it is replaced, so
+    edits made in Word or the web UI survive a rewrite."""
+    if not path.exists():
+        return
+    folder = path.parent / PREVIOUS_DIR
+    folder.mkdir(exist_ok=True)
+    stamp = datetime.now().strftime("%Y-%m-%d %H%M%S")
+    copy, n = folder / f"{path.stem} {stamp}{path.suffix}", 2
+    while copy.exists():
+        copy = folder / f"{path.stem} {stamp} ({n}){path.suffix}"
+        n += 1
+    shutil.copy2(path, copy)
+
+
+def save_letter(letters_dir: Path, job: dict[str, Any], text: str) -> tuple[Path, Path]:
+    """Writes the .md and .docx for a job, keeping what they replace. Returns both paths."""
+    letters_dir.mkdir(parents=True, exist_ok=True)
+    markdown_path = letters_dir / f"{job['job_id']}.md"
+    docx_path = docx_path_for(letters_dir, job["job_id"], job["company"], datetime.now(UTC).year)
+    _keep_previous(markdown_path)
+    _keep_previous(docx_path)
+    markdown_path.write_text(f"# {job['title']} — {job['company']}\n\n{text}\n", encoding="utf-8")
+    try:
+        _write_docx(text, docx_path, author_name(), portfolio_url())
+    except PermissionError:  # Windows locks a file that's open in Word
+        docx_path = docx_path.with_stem(f"{docx_path.stem} (new)")
+        logger.warning("letters: the .docx is open in Word, writing %s instead", docx_path.name)
+        _write_docx(text, docx_path, author_name(), portfolio_url())
+    return markdown_path, docx_path
+
+
+AUTH_FAILED = (
+    "Anthropic rejected ANTHROPIC_API_KEY (401 invalid x-api-key) — create a key at "
+    "console.anthropic.com → API Keys (it starts with sk-ant-api03-) and put it in .env"
+)
+
+
 def run_letter(conn: sqlite3.Connection, job_id: str, jd_file: Path | None = None) -> LetterResult:
     """`jd_file`: the full job ad saved as pdf/docx/txt/md, used instead of the
     (possibly truncated) description stored at ingest."""
+    try:
+        return _run_letter(conn, job_id, jd_file)
+    except anthropic.AuthenticationError as exc:
+        logger.error("letters: %s", exc)
+        return LetterResult(skipped_reason=AUTH_FAILED)
+
+
+def _run_letter(conn: sqlite3.Connection, job_id: str, jd_file: Path | None) -> LetterResult:
     secrets = load_secrets()
     if not secrets.anthropic_api_key:
         return LetterResult(skipped_reason="missing ANTHROPIC_API_KEY")
@@ -486,7 +558,7 @@ def run_letter(conn: sqlite3.Connection, job_id: str, jd_file: Path | None = Non
                 len(jd_text),
             )
             jd_text += TRUNCATION_NOTE
-    company_context = fetch_company_context(job["url"])
+    company_context = fetch_company_context(job["company_url"] or job["url"])
     similar_names = most_similar(jd_text, letters, top_n=3)
     example_letters = {name: letters[name] for name in similar_names}
 
@@ -519,6 +591,8 @@ def run_letter(conn: sqlite3.Connection, job_id: str, jd_file: Path | None = Non
             output_format=RequirementMapping,
         )
         record("mapping", response.usage)
+        if response.stop_reason == "max_tokens":
+            raise DraftCutOff(f"mapping hit the {MAPPING_MAX_TOKENS}-token output cap")
         if response.parsed_output is None:
             raise ParsedOutputMissing("no parsed_output on requirement mapping response")
         return response.parsed_output
@@ -613,7 +687,14 @@ def run_letter(conn: sqlite3.Connection, job_id: str, jd_file: Path | None = Non
             model=MODEL,
             max_tokens=MAPPING_MAX_TOKENS,
             system=FACTCHECK_SYSTEM,
-            messages=[{"role": "user", "content": f"Resume:\n{resume_text}\n\nLetter:\n{text}"}],
+            messages=[
+                {
+                    "role": "user",
+                    "content": _build_factcheck_message(
+                        resume_text, jd_text, company_context, text
+                    ),
+                }
+            ],
             output_format=FactCheck,
         )
         record("fact-check", response.usage)
@@ -626,7 +707,7 @@ def run_letter(conn: sqlite3.Connection, job_id: str, jd_file: Path | None = Non
     unverified: list[str] = []
     check = _with_retry(partial(call_factcheck, letter_text))
     if check is None:
-        unverified = ["(the automatic fact-check failed — read every claim against your resume)"]
+        unverified = ["(the automatic fact-check failed — check every claim yourself)"]
     elif check.unsupported:
         claims = "\n".join(f'- "{c.quote}" — {c.problem}' for c in check.unsupported)
         draft_messages += [
@@ -650,14 +731,7 @@ def run_letter(conn: sqlite3.Connection, job_id: str, jd_file: Path | None = Non
 
     letter_text = ensure_portfolio_line(letter_text, shown)
 
-    author = author_name()
-    markdown_path = LETTERS_DIR / f"{job_id}.md"
-    markdown_path.parent.mkdir(parents=True, exist_ok=True)
-    markdown_path.write_text(
-        f"# {job['title']} — {job['company']}\n\n{letter_text}\n", encoding="utf-8"
-    )
-    docx_path = docx_path_for(LETTERS_DIR, job_id, job["company"], datetime.now(UTC).year)
-    _write_docx(letter_text, docx_path, author, portfolio)
+    markdown_path, docx_path = save_letter(LETTERS_DIR, job, letter_text)
 
     logger.info(
         "letters: generated for job %s, %d/%d ad terms used%s, spend=$%.4f",

@@ -31,6 +31,12 @@ RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 MAX_RETRIES = 4
 
 
+def split_terms(query: str) -> list[str]:
+    """'robotics OR graduate engineer' -> one search per term. Job sites either
+    don't support OR or share one result limit across all the terms."""
+    return [term.strip() for term in query.split(" OR ") if term.strip()] or [""]
+
+
 class SourceBudgetExceeded(RuntimeError):
     """Raised when a source hits its per-run request cap."""
 

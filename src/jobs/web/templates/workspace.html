@@ -1,0 +1,188 @@
+{% extends "base.html" %}
+{% block title %}{{ job.title ~ ', ' ~ job.company if job and chosen else 'Job Seeker' }}{% endblock %}
+{% macro keep() %}{% for k, v in args.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}{% endmacro %}
+{% macro status_button(value, label, class='') %}
+<form method="post" action="{{ url_for('change_status', job_id=job.job_id) }}">{{ keep() }}<input type="hidden" name="status" value="{{ value }}"><button class="{{ class }}" type="submit">{{ label }}</button></form>
+{% endmacro %}
+{% block content %}
+<div class="workspace {{ 'has-choice' if chosen }}">
+<section class="list" aria-label="Jobs">
+  <nav class="tabs" aria-label="Job lists">
+    {% for key, label in views.items() %}
+    <a href="{{ url_for('jobs_list', view=key, sort=args.sort, found=args.found) }}" {% if view == key %}aria-current="page"{% endif %}>{{ label }} <span>{{ view_counts[key] }}</span></a>
+    {% endfor %}
+  </nav>
+  <nav class="tabs when" aria-label="When the job was found">
+    {% for key, label in periods.items() %}
+    <a href="{{ url_for('jobs_list', view=args.view, sort=args.sort, min=args.min, source=args.source, found=key or none) }}" {% if found == key %}aria-current="true"{% endif %}>{{ label }}</a>
+    {% endfor %}
+  </nav>
+  <form class="filters" method="get" action="{{ url_for('jobs_list') }}">
+    {% if args.view %}<input type="hidden" name="view" value="{{ args.view }}">{% endif %}
+    {% if args.found %}<input type="hidden" name="found" value="{{ args.found }}">{% endif %}
+    <div class="filter-row">
+      <input type="search" name="q" value="{{ args.q or '' }}" aria-label="Search all jobs" placeholder="Title, company or digest ID">
+      <select name="sort" aria-label="Sort" onchange="this.form.submit()">
+        {% for key, label in sorts.items() %}<option value="{{ key }}" {{ 'selected' if args.get('sort', 'score') == key }}>{{ label }}</option>{% endfor %}
+      </select>
+    </div>
+    <details {{ 'open' if args.min or args.source }}>
+      <summary>Filter by score or source</summary>
+      <div class="filter-row">
+        <select name="min" aria-label="Minimum score" onchange="this.form.submit()">
+          <option value="">Any score</option>
+          {% for n in (5, 6, 7, 8, 9) %}<option value="{{ n }}" {{ 'selected' if args.min == n|string }}>{{ n }} or higher</option>{% endfor %}
+        </select>
+        <select name="source" aria-label="Source" onchange="this.form.submit()">
+          <option value="">Any source</option>
+          {% for key, label in sources.items() %}<option value="{{ key }}" {{ 'selected' if args.source == key }}>{{ label }}</option>{% endfor %}
+        </select>
+      </div>
+    </details>
+  </form>
+  {% if args.q %}<p class="note">{{ total }} result{{ '' if total == 1 else 's' }} across all jobs. <a href="{{ url_for('jobs_list', view=args.view, sort=args.sort, found=args.found) }}">Clear search</a></p>{% endif %}
+  <div class="rows" id="rows">
+  {% for row in rows %}
+    {% set closes = row.deadline | closing %}
+    <a class="row" href="{{ url_for('job_detail', job_id=row.job_id, page=page if page > 1 else none, **args) }}" {% if job and row.job_id == job.job_id %}aria-current="true"{% endif %}>
+      <span class="score {{ 'high' if (row.relevance or 0) >= 8 }}">{% if row.relevance is none %}<span title="Not scored">–</span>{% else %}{{ row.relevance }}{% endif %}</span>
+      <span class="row-text">
+        <strong>{{ row.title }}</strong>
+        <span>{{ row.company }}{% if row.location_raw %}, {{ row.location_raw.split(',')[0] }}{% endif %}</span>
+        {% if closes %}<span class="{{ 'due' if not closes.startswith('Closed') }}">{{ closes }}</span>{% endif %}
+        {% set status = row.status if view == 'all' else none %}
+        {% if row.job_id in lettered or status %}<span>{{ [('letter ready' if row.job_id in lettered), status] | select | join(', ') | capitalize }}</span>{% endif %}
+      </span>
+    </a>
+  {% else %}
+    <div class="empty">
+    {% if args.q %}<p>Nothing matches “{{ args.q }}”. If that's an ID from a digest, press Sync now and search again.</p>
+    {% elif not any_jobs %}<p>No jobs here yet. Press Sync now to get last night's from GitHub.</p>
+    {% elif args.min or args.source %}<p>No jobs match these filters. <a href="{{ url_for('jobs_list', view=args.view, sort=args.sort, found=args.found) }}">Clear them</a></p>
+    {% elif found %}<p>Nothing in this list was found {{ 'today' if found == 'today' else 'in the last 7 days' }}. <a href="{{ url_for('jobs_list', view=args.view, sort=args.sort) }}">Show any time</a></p>
+    {% elif view == 'review' %}<p>You're up to date. New matches appear here after the next sync.</p>
+    {% elif view == 'shortlisted' %}<p>Jobs you shortlist or add yourself appear here.</p>
+    {% else %}<p>Jobs you mark as applied appear here.</p>{% endif %}
+    </div>
+  {% endfor %}
+  </div>
+  {% if pages > 1 %}
+  <nav class="pager" aria-label="Pages">
+    {% if page > 1 %}<a href="{{ url_for('jobs_list', page=page-1, **args) }}">Previous</a>{% endif %}
+    <span>Page {{ page }} of {{ pages }}</span>
+    {% if page < pages %}<a href="{{ url_for('jobs_list', page=page+1, **args) }}">Next</a>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+
+<main class="detail">
+{% if job %}
+  <a class="back" href="{{ url_for('jobs_list', **args) }}">Back to the list</a>
+  <section class="hero {{ 'hot' if (job.relevance or 0) >= 8 }}">
+  <div class="job-head">
+    <div>
+      <h1>{{ job.title }}</h1>
+      <p class="muted">{{ job.company }}{% if job.location_raw %}, {{ job.location_raw }}{% endif %}. Found {{ job.first_seen_at | date }}.
+        {% if job.url.startswith(('http://', 'https://')) %}<a href="{{ job.url }}" target="_blank" rel="noopener noreferrer">Open the ad</a>{% endif %}
+        {% if job.company_url and job.company_url.startswith(('http://', 'https://')) %}<a href="{{ job.company_url }}" target="_blank" rel="noopener noreferrer">Company site</a>{% endif %}</p>
+    </div>
+    <div class="actions">
+      {% if job.status %}
+        <span class="state">{{ job.status | capitalize }} {{ job.status_at | date }}</span>
+        {{ status_button('', 'Undo') }}
+      {% endif %}
+      {% if job.status not in ('skipped', 'applied') %}{{ status_button('skipped', 'Skip') }}{% endif %}
+      {% if not job.status %}{{ status_button('shortlisted', 'Shortlist') }}{% endif %}
+      {% if job.status != 'applied' %}{{ status_button('applied', 'Mark as applied', 'solid') }}{% endif %}
+    </div>
+  </div>
+  <p class="verdict">
+    {% if job.relevance is not none %}<strong><span class="dots">{{ job.relevance }}</span> out of 10.</strong>{% endif %}
+    <span>{% if job.relevance is none %}Not scored.{% else %}{{ job.reason or '' }}{% endif %}
+    {% if job.visa_flag %}Visa: {{ job.visa_flag }}{{ '' if job.visa_flag.endswith('.') else '.' }}{% endif %}
+    {% set closes = job.deadline | closing %}{% if closes %}<span class="due">{{ closes }}{% if not closes.startswith('Closed') %} ({{ job.deadline | date }}){% endif %}.</span>{% endif %}</span>
+  </p>
+  </section>
+
+  <div class="sheets">
+    <section class="letter" id="letter" aria-label="Cover letter">
+    {% if letter %}
+      <form method="post" action="{{ url_for('save_letter', job_id=job.job_id) }}" id="letter-form">
+        {{ keep() }}
+        <div class="sheet-head">
+          <h2>Cover letter</h2>
+          <button type="button" id="copy-letter">Copy</button>
+          <button type="submit" name="then" value="download">Download .docx</button>
+        </div>
+        {% if checks %}
+        <div class="checks"><strong>Check before sending</strong>
+          <ul>{% for c in checks %}<li>{{ c }}</li>{% endfor %}</ul></div>
+        {% endif %}
+        <textarea name="letter" id="letter-text" aria-label="Letter text" spellcheck="true">{{ letter }}</textarea>
+        <div class="sheet-foot">
+          <button type="submit" class="outline">Save edits</button>
+          <span class="muted" id="letter-state" role="status">Saving keeps the old version too.</span>
+        </div>
+      </form>
+    {% else %}
+      <div class="sheet-head"><h2>Cover letter</h2></div>
+    {% endif %}
+      <form class="write" method="post" action="{{ url_for('make_letter', job_id=job.job_id) }}" data-busy="Writing and checking, about a minute…">
+        {{ keep() }}
+        {% set need_ad = truncated or not job.description %}
+        {% if need_ad %}<p class="due">{{ 'Only the start of this ad was saved, so a letter would miss most of the requirements.' if truncated else 'This job has no ad text saved.' }} Paste the full ad first.</p>{% endif %}
+        <details {{ 'open' if need_ad }}>
+          <summary>{{ 'Full ad text' if need_ad else 'Use different ad text' }}</summary>
+          <textarea name="description" aria-label="Full ad text" placeholder="Open the ad, copy the whole description and paste it here."></textarea>
+        </details>
+        <button type="submit" class="{{ '' if letter else 'solid' }}">{{ 'Write a new version' if letter else 'Write cover letter' }}</button>
+        <p class="muted">Takes about a minute and costs 10 to 25 cents.{{ ' Your saved version is kept.' if letter }}</p>
+      </form>
+    </section>
+    <section class="ad" aria-label="Job ad">
+      <h2>The ad</h2>
+      {% if job.description %}<div class="ad-text">{{ job.description | ad }}</div>{% else %}<p class="muted">No ad text saved.</p>{% endif %}
+      <p class="muted">Digest ID {{ job.job_id }}</p>
+    </section>
+  </div>
+{% endif %}
+</main>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+  // Keep the selected job in view when moving down a long list.
+  var current = document.querySelector('.row[aria-current]');
+  if (current) {
+    var rows = document.getElementById("rows");
+    rows.scrollTop = current.offsetTop - rows.offsetTop - rows.clientHeight / 3;
+  }
+  var text = document.getElementById("letter-text");
+  if (text) {
+    var state = document.getElementById("letter-state"), leaving = false;
+    var fit = function () { text.style.height = "auto"; text.style.height = text.scrollHeight + 2 + "px"; };
+    var dirty = function () { return text.value !== text.defaultValue; };
+    fit();
+    window.addEventListener("resize", fit);
+    text.addEventListener("input", function () {
+      fit();
+      state.textContent = dirty() ? "Not saved yet." : "Saving keeps the old version too.";
+    });
+    document.getElementById("letter-form").addEventListener("submit", function (e) {
+      if (e.submitter && e.submitter.value === "download") {
+        // The page stays open after a download, and the text is now saved.
+        leaving = true;
+        setTimeout(function () { leaving = false; text.defaultValue = text.value; state.textContent = "Saved."; }, 500);
+      } else leaving = true;
+    });
+    window.addEventListener("beforeunload", function (e) { if (!leaving && dirty()) e.preventDefault(); });
+    document.getElementById("copy-letter").addEventListener("click", function () {
+      var btn = this;
+      navigator.clipboard.writeText(text.value).then(function () {
+        btn.textContent = "Copied";
+        setTimeout(function () { btn.textContent = "Copy"; }, 1500);
+      });
+    });
+  }
+</script>
+{% endblock %}

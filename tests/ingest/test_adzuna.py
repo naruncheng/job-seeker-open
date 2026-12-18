@@ -4,6 +4,7 @@ import pytest
 
 from jobs.config import Secrets, Settings
 from jobs.ingest import adzuna
+from jobs.ingest.schema import FetchIncomplete
 from tests.conftest import load_fixture
 from tests.ingest.conftest import FakeFetchClient
 
@@ -80,13 +81,14 @@ def test_fetch_stops_paging_on_empty_page(monkeypatch: pytest.MonkeyPatch) -> No
     assert len(client.calls) == 1  # stopped after first empty page, not 5
 
 
-def test_fetch_skips_gracefully_without_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_credentials_are_reported_not_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(adzuna, "load_secrets", lambda: MISSING_SECRETS)
     client = FakeFetchClient({"results": []})
 
-    jobs = adzuna.fetch(SETTINGS, client=client)  # type: ignore[arg-type]
+    with pytest.raises(FetchIncomplete) as caught:
+        adzuna.fetch(SETTINGS, client=client)  # type: ignore[arg-type]
 
-    assert jobs == []
+    assert caught.value.problems == ["adzuna (no API key)"]
     assert client.calls == []
 
 
@@ -113,3 +115,42 @@ def test_fetch_runs_each_or_term_as_separate_search(monkeypatch: pytest.MonkeyPa
     adzuna.fetch(settings, client=client)  # type: ignore[arg-type]
 
     assert len(client.calls) == 2
+
+
+def test_extra_searches_use_their_own_location(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(adzuna, "load_secrets", lambda: FAKE_SECRETS)
+    cfg = {
+        "what": "robotics",
+        "where": "Melbourne",
+        "max_pages": 1,
+        "extra_searches": [{"what": "graduate engineer", "where": ""}],
+    }
+    client = FakeFetchClient({"results": []})
+
+    adzuna.fetch(Settings(raw={"ingest": {"adzuna": cfg}}), client=client)  # type: ignore[arg-type]
+
+    params = [call[1] for call in client.calls]
+    assert [p["what"] for p in params] == ["robotics", "graduate engineer"]
+    assert params[0]["where"] == "Melbourne"
+    assert "where" not in params[1]
+
+
+def test_failure_part_way_keeps_jobs_and_reports(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(adzuna, "load_secrets", lambda: FAKE_SECRETS)
+    good = load_fixture("adzuna_au_search.json")
+
+    class FlakyClient:
+        calls = 0
+
+        def get_json(self, *args: object, **kwargs: object) -> object:
+            self.calls += 1
+            if self.calls > 1:
+                raise RuntimeError("boom app_key=secret")
+            return good
+
+    settings = Settings(raw={"ingest": {"adzuna": {"what": "a OR b", "max_pages": 1}}})
+    with pytest.raises(FetchIncomplete) as caught:
+        adzuna.fetch(settings, client=FlakyClient())  # type: ignore[arg-type]
+
+    assert caught.value.jobs
+    assert caught.value.problems == ["adzuna (stopped early)"]  # no URL, so no API key

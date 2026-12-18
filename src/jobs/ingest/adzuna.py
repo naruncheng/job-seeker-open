@@ -6,8 +6,8 @@ import logging
 from typing import Any
 
 from jobs.config import Settings, load_secrets
-from jobs.ingest.base import FetchClient
-from jobs.ingest.schema import RawJob
+from jobs.ingest.base import FetchClient, split_terms
+from jobs.ingest.schema import FetchIncomplete, RawJob
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +18,7 @@ def fetch(settings: Settings, client: FetchClient | None = None) -> list[RawJob]
     secrets = load_secrets()
     if not secrets.adzuna_app_id or not secrets.adzuna_app_key:
         logger.warning("adzuna: ADZUNA_APP_ID/ADZUNA_APP_KEY not set, skipping source")
-        return []
+        raise FetchIncomplete(["adzuna (no API key)"])
 
     cfg = settings.get("ingest", "adzuna", default={})
     country = cfg.get("country", "au")
@@ -35,10 +35,12 @@ def fetch(settings: Settings, client: FetchClient | None = None) -> list[RawJob]
     # Adzuna's `what` requires ALL words to match, so a literal "a OR b" query
     # matches nothing. Run each OR-separated term as its own search instead;
     # duplicates across terms are collapsed by normalize/dedupe.
-    terms = [t.strip() for t in what.split(" OR ") if t.strip()] or [""]
+    searches = [(term, where) for term in split_terms(what)]
+    for extra in cfg.get("extra_searches") or []:
+        searches += [(term, extra.get("where", "")) for term in split_terms(extra.get("what", ""))]
     jobs: list[RawJob] = []
     try:
-        for term in terms:
+        for term, place in searches:
             for page in range(1, max_pages + 1):
                 params: dict[str, Any] = {
                     "app_id": secrets.adzuna_app_id,
@@ -48,18 +50,19 @@ def fetch(settings: Settings, client: FetchClient | None = None) -> list[RawJob]
                 }
                 if term:
                     params["what"] = term
-                if where:
-                    params["where"] = where
+                if place:
+                    params["where"] = place
                 data = client.get_json(f"{BASE_URL}/{country}/search/{page}", params=params)
                 results = data.get("results", []) if isinstance(data, dict) else []
                 if not results:
                     break
                 for item in results:
                     jobs.append(_to_raw_job(item))
-    except Exception:
+    except Exception as exc:
         logger.exception("adzuna: fetch failed after %d jobs", len(jobs))
         if not jobs:
             raise  # nothing collected: let the runner mark the source degraded
+        raise FetchIncomplete(["adzuna (stopped early)"], jobs) from exc
     finally:
         if owns_client:
             client.close()

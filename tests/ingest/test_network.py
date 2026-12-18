@@ -34,13 +34,12 @@ def test_ashby_fetch_real_board() -> None:
     assert all(job.title for job in jobs)
 
 
-def test_adzuna_fetch_degrades_gracefully_on_real_auth_failure(
+def test_adzuna_raises_on_real_auth_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # We don't ship real Adzuna credentials in this repo, so this test hits
     # the real endpoint with throwaway ones and confirms the resulting 401
-    # is caught (per CLAUDE.md §5, one dead source never kills the run)
-    # rather than propagating as a crash.
+    # reaches the run, which marks Adzuna degraded (CLAUDE.md §5).
     fake_secrets = Secrets(
         anthropic_api_key=None,
         adzuna_app_id="throwaway-id",
@@ -57,18 +56,17 @@ def test_adzuna_fetch_degrades_gracefully_on_real_auth_failure(
     monkeypatch.setattr(adzuna, "load_secrets", lambda: fake_secrets)
     settings = Settings(raw={"ingest": {"adzuna": {"max_pages": 1}}})
 
-    jobs = adzuna.fetch(settings)
+    with pytest.raises(Exception):  # noqa: B017 - the run marks any exception degraded
+        adzuna.fetch(settings)
 
-    assert jobs == []
 
-
-def test_jobspy_fetch_does_not_raise() -> None:
+def test_jobspy_fetch_real_search() -> None:
     settings = Settings(
         raw={
             "ingest": {
                 "jobspy": {
                     "site_names": ["indeed"],
-                    "search_term": "mechatronics engineer",
+                    "search_term": "engineer",
                     "location": "Melbourne, Australia",
                     "results_wanted": 5,
                     "hours_old": 72,
@@ -77,4 +75,4 @@ def test_jobspy_fetch_does_not_raise() -> None:
         }
     )
     jobs = jobspy_source.fetch(settings)
-    assert isinstance(jobs, list)
+    assert len(jobs) > 0

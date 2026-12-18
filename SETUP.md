@@ -16,19 +16,19 @@ All of it is free tier except the Anthropic API.
 
 | Thing | Cost |
 |---|---|
-| **Anthropic API — scoring** (Haiku 4.5, $1/$5 per 1M tokens) | **~$0.02–0.03 per nightly run** |
+| **Anthropic API — scoring** (Haiku 5.5, $0.10/$0.50 per 1M tokens) | **about a cent per nightly run** |
 | **Anthropic API — cover letters** (Sonnet 5, $2/$10 per 1M tokens) | **~$0.10–0.25 per letter** |
 | **Anthropic API — style guide** (Sonnet 5, one-off) | **~$0.02 once** (or $0 if you write it by hand) |
-| **First-run backfill** (scoring ~650 existing listings once) | **~$0.50 once** |
-| Adzuna API | $0 (free tier; 2 calls/night) |
+| **First-run backfill** (scoring ~650 existing listings once) | **~$0.10–0.20 once** |
+| Adzuna API | $0 (free tier; up to 20 calls/night) |
 | jobspy (LinkedIn/Indeed/Glassdoor) | $0 (no account) |
 | Greenhouse / Lever / Ashby board APIs | $0 (public, no auth) |
 | Discord webhook | $0 |
 | Gmail SMTP | $0 |
-| GitHub Actions | $0 — this repo is private, so the GitHub Free plan's 2,000 min/month applies; the nightly run uses ~3 min × 30 = **~90 min/month**, about 4.5% of it |
+| GitHub Actions | $0 — this repo is private, so the GitHub Free plan's 2,000 min/month applies; the nightly run uses ~10 min × 30 = **~300 min/month**, about 15% of it |
 | GitHub Actions cache (for `jobs.db`) | $0 (10 GB limit; the db is a few MB) |
 
-Essentially all the cost is the Anthropic API, paid per run: a few cents
+Essentially all the cost is the Anthropic API, paid per run: about a cent
 for each nightly scoring run, plus each letter you ask for. You'll need to
 load credit on the Anthropic console to start: **$5 is all you need, and it
 should last you a while** (roughly a month of nightly runs plus 15 or more
@@ -45,7 +45,7 @@ Two things keep this cheap by design:
 There's also a hard stop: `scoring.budget_cap_usd` in
 `config/settings.yaml` (default `$1.00`) aborts a run mid-way if estimated
 spend would exceed it. It's a circuit breaker, not a target — a normal
-night costs a few cents.
+night costs about a cent.
 
 ---
 
@@ -74,8 +74,8 @@ Check it installed:
 uv run jobs --help
 ```
 
-You should see the six commands: `ingest`, `score`, `digest`,
-`style-guide`, `letter`, `stats`.
+You should see the commands: `ingest`, `score`, `digest`, `style-guide`,
+`letter`, `add`, `sync`, `web`, `stats`.
 
 ---
 
@@ -216,13 +216,14 @@ uv run jobs ingest
 ```
 Expect several hundred jobs on the very first run (it's seeing every open
 listing on your configured boards for the first time). Every subsequent run
-only reports genuinely new ones. Takes ~20 seconds.
+only reports genuinely new ones. Takes about 8 minutes: LinkedIn is searched
+one term at a time, slowly on purpose.
 
 ```bash
 uv run jobs score
 ```
-The first run is a backfill of everything just ingested — roughly **$0.50**
-for ~650 jobs, and a few minutes. If it hits the `$1` cap it stops cleanly
+The first run is a backfill of everything just ingested — roughly **10 to 20
+cents** for ~650 jobs, and a few minutes. If it hits the `$1` cap it stops cleanly
 and prints "Stopped early: budget cap reached" — just run it again to
 continue where it left off. Nightly runs after this cost cents.
 
@@ -263,8 +264,7 @@ Pick one of these two. They differ in an important way, explained after.
 
 ### Option A — Run it on your own machine
 
-One database, so job ids from the digest always resolve locally with no
-extra step before `jobs letter`.
+One database, on your machine, with nothing to sync.
 
 **macOS/Linux** — `crontab -e`, then (use absolute paths; `which uv` to find
 yours):
@@ -304,7 +304,8 @@ git push
 ```
 
 Keep the repo **private** — `profile.md` describes you. Your resume, cover
-letters, `.env` and the database are gitignored and never go up. Every time
+letters and `.env` are gitignored and never go up. The job database does, on
+the `jobs-data` branch: public ads plus your scores and the reasons for them. Every time
 you edit one of those config files later, commit and push again or the
 nightly run keeps using the old version.
 
@@ -322,9 +323,9 @@ with *"The action … is not allowed"*. Under **Actions permissions** pick one:
 - **Allow *you*, and select non-*you*, actions** (stricter): tick **Allow
   actions created by GitHub** and add `astral-sh/setup-uv@*` to the list.
 
-Click **Save**. Optionally, under **Workflow permissions** choose **Read
-repository contents and packages permissions** — the workflow never writes
-to the repo.
+Click **Save**. You can leave **Workflow permissions** on the read-only
+option: the workflow file asks for write access itself, and uses it only to
+replace the `jobs-data` branch that your PC syncs from.
 
 **3. Add the secrets.** Repo → **Settings** → **Secrets and variables** →
 **Actions** → **New repository secret**, once for each of these. In the
@@ -348,7 +349,7 @@ USER_AGENT_EMAIL       DIGEST_FROM_EMAIL
 **4. Run it once to test.** Repo → **Actions** tab → click **Nightly ingest +
 digest** in the left sidebar → **Run workflow** (a dropdown above the list of
 runs) → the green **Run workflow** button. Open the new run; it should take
-a few minutes and the digest arrives in Discord and email.
+about 10 minutes and the digest arrives in Discord and email.
 
 Use **Run workflow**, *not* **Re-run jobs** inside an old run. Re-run repeats
 the *original commit* with today's secrets, so it keeps running old code
@@ -357,11 +358,11 @@ the top.
 
 **What to expect on the first run:** the cloud starts with an empty
 database, so it ingests, scores and digests everything currently available
-(roughly $0.40 of scoring and a big digest, including jobs you may already
+(10 to 20 cents of scoring and a big digest, including jobs you may already
 have seen locally). After that, each night only new jobs are scored and sent.
-The footer lists jobs per source. If `jobspy` shows 0 or very few, LinkedIn
-and Indeed are probably blocking GitHub's servers (common for cloud IPs);
-Adzuna is API-based and is the reliable source.
+The footer lists jobs per source and names any that failed. "linkedin (no
+results, may be blocked)" means LinkedIn is probably refusing GitHub's servers
+(common for cloud IPs); Adzuna is API-based and is the reliable source.
 
 **Persistence and starting afresh.** The workflow keeps `data/jobs.db`
 between runs via `actions/cache`, so dedupe works across nights. To wipe the
@@ -371,25 +372,17 @@ treats everything as new. (A cache unused for 7 days is deleted
 automatically; a nightly run keeps it fresh. If it's ever lost, old jobs show
 up once more and then it settles.)
 
-**Cost and failures.** The run takes a few minutes, about 90 min/month, well
+**Cost and failures.** The run takes about 10 minutes, or 300 min/month, well
 inside GitHub's free allowance for private repos, and the per-run
 `scoring.budget_cap_usd` still applies. If a scheduled run fails, GitHub
 emails you and the Actions tab shows the log. The "Node.js 20 is deprecated"
 warning on a run page is harmless.
 
-### The catch with Option B
-
-The GitHub Actions run has **its own** copy of `data/jobs.db`, in the cloud.
-Your laptop's copy stays empty. So a job id from a cloud-generated digest
-won't resolve locally, and `jobs letter a1b2c3d4` will say *"no job found
-with id 'a1b2c3d4'"*.
-
-Fix: run `uv run jobs ingest` locally once (~40s) before using `jobs
-letter`. Job ids are a deterministic hash of
-title + company + location, so the same listing gets the same id on any
-machine — and letters only need the job row to exist, not a score.
-
-Option A avoids this entirely.
+**Your PC's copy.** The last step puts the run's `jobs.db` on a branch called
+`jobs-data`, and `jobs web` / `jobs sync` copy it into your local database, so
+a job ID from the digest works on your PC. Run the workflow once (part 4)
+before the first sync. If a nightly run stops happening, the top of the web UI
+says so after a day and a half.
 
 ---
 
@@ -399,8 +392,7 @@ Option A avoids this entirely.
 2. Morning, on your phone: skim it. Usually you do nothing.
 3. When something's worth applying to, at your PC:
    ```bash
-   uv run jobs ingest        # only if the nightly runs on GitHub Actions — see Step 10
-   uv run jobs letter <id>   # read it, edit it
+   uv run jobs web           # syncs with GitHub, then opens the web UI
    ```
 
 ---
@@ -411,14 +403,16 @@ Option A avoids this entirely.
 |---|---|
 | `Scoring skipped: missing ANTHROPIC_API_KEY` | `.env` not filled in, or you're in a different directory than the repo root. |
 | `Digest not sent` / `Discord: not sent` | Missing `DISCORD_WEBHOOK_URL` or SMTP vars. The log line names exactly which. |
-| `no job found with id 'x'` | Cloud/local database split — run `uv run jobs ingest` locally first (see Step 10). |
+| `no job found with id 'x'` | Your PC hasn't got last night's jobs yet. Run `uv run jobs sync`, or press **Sync now** in the web UI. |
 | `Letter not generated: no style guide` | Run `uv run jobs style-guide` (or hand-write `data/style_guide.md`). |
-| jobspy returns 0 jobs | Normal and expected sometimes — LinkedIn/Indeed/Glassdoor actively block scrapers. It degrades to zero results and is marked degraded in the digest footer; other sources are unaffected. |
+| jobspy returns 0 jobs | Normal and expected sometimes — LinkedIn/Indeed/Glassdoor actively block scrapers. The digest footer names the blocked site; other sources are unaffected. |
 | Scoring stopped early | Budget cap hit. Re-run `uv run jobs score` to continue, or raise `scoring.budget_cap_usd`. |
 | Actions run fails at once: *"The action … is not allowed"* | Repo Settings → Actions → General blocks the outside actions. Allow GitHub-made actions and `astral-sh/setup-uv@*` (Step 10, Option B, part 2). |
 | Digest step crashes on `int()` / `SMTP_PORT` | Old code plus an unset secret (GitHub passes it as blank). Fixed in the current code — push, then use **Run workflow**, not **Re-run jobs**. |
 | Cloud digest still shows removed companies / Adzuna = 0 | You re-ran an old run, which reuses the old commit. Start a fresh run with **Run workflow**. |
-| Digest footer shows `jobspy` at 0 in the cloud | LinkedIn/Indeed often block GitHub's servers. Adzuna still works; nothing to fix. |
+| Digest footer says "linkedin (no results, may be blocked)" | LinkedIn/Indeed often block GitHub's servers. Adzuna still works. To search them from home instead, use **More → Search from this PC** in the web UI, then **Score new jobs**. |
+| "GitHub has no job database yet" when syncing | The nightly run hasn't finished once since this was added. Start one: Actions → Nightly ingest + digest → **Run workflow**. |
+| "Couldn't reach GitHub" when syncing | Run `git fetch` in the project folder. If it asks you to sign in, do that once and sync again. |
 | Nightly Actions run never fires | The workflow isn't on the repo's default branch (see Step 10, Option B). |
 | Nightly run arrives late, or skips a night | Expected occasionally — GitHub queues scheduled workflows globally and can delay or drop them under load. The cron is set to an odd minute (19:17 UTC) rather than on the hour to reduce this. Nothing is lost: undelivered jobs stay unnotified and appear in the next digest. |
-| Digest suddenly huge again, and scoring re-charges you | The Actions cache holding `jobs.db` is evicted after ~7 days without being accessed, so if the nightly stops running for a week or more, the next run starts from an empty database and re-scores everything (~$0.50). Harmless but noisy — the `--force`-free dedupe means it settles down again the next night. |
+| Digest suddenly huge again, and scoring re-charges you | The Actions cache holding `jobs.db` is evicted after ~7 days without being accessed, so if the nightly stops running for a week or more, the next run starts from an empty database and re-scores everything (10 to 20 cents). Harmless but noisy — the `--force`-free dedupe means it settles down again the next night. |

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 # USD per token (not per-million) for input/output, keyed by model id.
 PRICING_PER_TOKEN: dict[str, dict[str, float]] = {
+    # Prompts up to 100K tokens, which a batch of 10 ads stays well under.
+    "claude-haiku-5-5": {"input": 0.10 / 1_000_000, "output": 0.50 / 1_000_000},
     "claude-haiku-4-5": {"input": 1.00 / 1_000_000, "output": 5.00 / 1_000_000},
     "claude-sonnet-5": {"input": 2.00 / 1_000_000, "output": 10.00 / 1_000_000},
 }

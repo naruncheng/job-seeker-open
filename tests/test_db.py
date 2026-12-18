@@ -2,7 +2,16 @@ from __future__ import annotations
 
 import sqlite3
 
-from jobs.db import count_jobs, get_job, get_unnotified_jobs, mark_notified, upsert_job
+from jobs.db import (
+    count_jobs,
+    get_job,
+    get_unnotified_jobs,
+    list_jobs,
+    mark_notified,
+    set_status,
+    today_iso,
+    upsert_job,
+)
 
 
 def _insert(conn: sqlite3.Connection, job_id: str, title: str = "Engineer") -> None:
@@ -116,3 +125,36 @@ def test_resighting_never_overwrites_an_existing_description(db_conn: sqlite3.Co
     _upsert_with_description(db_conn, "Original ad")
     _upsert_with_description(db_conn, "Different text")
     assert get_job(db_conn, "abc123")["description"] == "Original ad"
+
+
+def test_list_views_and_closing_order(db_conn: sqlite3.Connection) -> None:
+    rows = {  # id: (relevance, deadline)
+        "later": (7, "2999-02-01"),
+        "sooner": (7, "2999-01-01"),
+        "today": (7, today_iso()),
+        "rolling": (9, "rolling"),
+        "nodate": (8, None),
+        "closed": (9, "2020-01-01"),
+        "weak": (4, None),
+        "applied": (9, None),
+        "unscored": (None, None),
+    }
+    for job_id, (relevance, deadline) in rows.items():
+        _insert(db_conn, job_id)
+        db_conn.execute(
+            "UPDATE jobs SET relevance = ?, deadline = ? WHERE job_id = ?",
+            (relevance, deadline, job_id),
+        )
+    set_status(db_conn, "applied", "applied")
+
+    def ids(**kwargs: object) -> list[str]:
+        return [row["job_id"] for row in list_jobs(db_conn, **kwargs)[0]]  # type: ignore[arg-type]
+
+    review = ids(view="review", sort="closing")
+    assert review == ["today", "sooner", "later", "rolling", "nodate"]
+    assert ids(view="applied") == ["applied"]
+    assert len(ids(view="all")) == len(rows)
+    assert ids(query="ROLLING") == ["rolling"]  # an exact ID, any case
+
+    set_status(db_conn, "applied", None)
+    assert "applied" in ids(view="review")

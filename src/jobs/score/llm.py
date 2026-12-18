@@ -22,9 +22,13 @@ from jobs.score.schema import BatchScoreResult, JobScore
 
 logger = logging.getLogger(__name__)
 
-MODEL = "claude-haiku-4-5"
-MAX_TOKENS = 4096
-MAX_DESCRIPTION_CHARS = 1200
+MODEL = "claude-haiku-5-5"
+# Haiku 5.5 thinks before answering, and that counts against this cap too.
+MAX_TOKENS = 16000
+# Effectively the whole ad (a long one is ~8,000 characters). Experience and
+# citizenship requirements sit near the end, so a short cut-off hides the hard
+# excludes. This only stops a freak page from blowing up a batch.
+MAX_DESCRIPTION_CHARS = 20_000
 
 SYSTEM_INSTRUCTIONS = """\
 You score job listings for relevance against a candidate's profile.

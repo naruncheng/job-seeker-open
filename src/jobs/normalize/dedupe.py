@@ -81,6 +81,7 @@ def store_jobs(
             salary_currency=job.salary_currency,
             posted_at=job.posted_at,
             raw_payload=job.model_dump_json(),
+            company_url=job.company_url,
         )
         if is_new:
             result.new_job_ids.append(job_id)

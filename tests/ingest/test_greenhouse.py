@@ -35,13 +35,15 @@ def test_fetch_hits_expected_url_and_params() -> None:
     ]
 
 
-def test_fetch_degrades_to_empty_list_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fetch_error_propagates_so_the_run_marks_it_degraded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     class BoomClient(FakeFetchClient):
         def get_json(self, *args: object, **kwargs: object) -> object:
             raise RuntimeError("boom")
 
-    jobs = greenhouse.fetch("Acme", "acme", client=BoomClient({}))  # type: ignore[arg-type]
-    assert jobs == []
+    with pytest.raises(RuntimeError):
+        greenhouse.fetch("Acme", "acme", client=BoomClient({}))  # type: ignore[arg-type]
 
 
 def test_fetch_handles_non_dict_response() -> None:

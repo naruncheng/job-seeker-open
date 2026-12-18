@@ -9,8 +9,17 @@ on:
     - cron: "17 19 * * *"
   workflow_dispatch: {}
 
+permissions:
+  contents: write # only to push the jobs-data branch (last step)
+
+# Two runs at once would each publish a database missing the other's jobs.
+concurrency: nightly
+
 jobs:
   run:
+    # The public template repo has no secrets and shouldn't publish a database;
+    # your own copy of it runs normally.
+    if: github.repository != 'naruncheng/job-seeker-open'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -51,3 +60,11 @@ jobs:
           DIGEST_TO_EMAIL: ${{ secrets.DIGEST_TO_EMAIL }}
           DIGEST_FROM_EMAIL: ${{ secrets.DIGEST_FROM_EMAIL }}
         run: uv run jobs digest
+
+      # `jobs sync` and the web UI read this branch. It only ever holds one
+      # commit, so the repo doesn't grow every night.
+      - name: Publish jobs.db for the laptop
+        if: ${{ !cancelled() }}
+        env:
+          REMOTE: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
+        run: bash .github/publish-db.sh data/jobs.db "$REMOTE"

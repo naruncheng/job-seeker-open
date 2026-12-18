@@ -37,7 +37,9 @@ class RequirementEvidence(BaseModel):
 
 class UnsupportedClaim(BaseModel):
     quote: str = Field(description="The exact text from the letter.")
-    problem: str = Field(description="What the resume actually says, or that it says nothing.")
+    problem: str = Field(
+        description="What the resume or ad actually says, or that it says nothing."
+    )
 
 
 class FactCheck(BaseModel):

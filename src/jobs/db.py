@@ -12,15 +12,13 @@ import json
 import sqlite3
 from collections.abc import Iterable
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 from jobs.config import DATA_DIR
 
 DEFAULT_DB_PATH = DATA_DIR / "jobs.db"
-
-_SCHEMA_VERSION = 1
 
 _CREATE_MIGRATIONS = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -73,6 +71,22 @@ _CREATE_JOBS_SCORED_IDX = """
 CREATE INDEX IF NOT EXISTS idx_jobs_scored_at ON jobs(scored_at);
 """
 
+# status: NULL until I decide, then one of STATUSES. Local to this PC.
+_ADD_TRACKING_COLUMNS = [
+    "ALTER TABLE jobs ADD COLUMN company_url TEXT",
+    "ALTER TABLE jobs ADD COLUMN status TEXT",
+    "ALTER TABLE jobs ADD COLUMN status_at TEXT",
+]
+
+# The model is asked for an ISO date but `deadline` is free text; anything else
+# ("rolling") counts as no known deadline rather than being compared as one.
+_DEADLINE_SQL = (
+    "CASE WHEN deadline GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'"
+    " THEN substr(deadline, 1, 10) END"
+)
+
+STATUSES = ("shortlisted", "applied", "skipped")
+
 _CREATE_RUN_LOG = """
 CREATE TABLE IF NOT EXISTS run_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -89,6 +103,11 @@ CREATE INDEX IF NOT EXISTS idx_run_log_stage ON run_log(stage, finished_at);
 
 def now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def today_iso() -> str:
+    """Today in local time, comparable with the ISO dates in `deadline`."""
+    return date.today().isoformat()
 
 
 def get_connection(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
@@ -120,6 +139,13 @@ def migrate(conn: sqlite3.Connection) -> None:
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (2, now_iso()),
             )
+        if 3 not in applied:
+            for statement in _ADD_TRACKING_COLUMNS:
+                conn.execute(statement)
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                (3, now_iso()),
+            )
 
 
 def upsert_job(
@@ -142,6 +168,7 @@ def upsert_job(
     salary_currency: str | None,
     posted_at: str | None,
     raw_payload: str | None,
+    company_url: str | None = None,
 ) -> bool:
     """Insert a job, or refresh last_seen_at if it's already known.
 
@@ -157,8 +184,9 @@ def upsert_job(
         with conn:
             conn.execute(
                 "UPDATE jobs SET last_seen_at = ?,"
-                " description = COALESCE(NULLIF(description, ''), ?) WHERE job_id = ?",
-                (timestamp, description, job_id),
+                " description = COALESCE(NULLIF(description, ''), ?),"
+                " company_url = COALESCE(company_url, ?) WHERE job_id = ?",
+                (timestamp, description, company_url, job_id),
             )
         return False
 
@@ -169,8 +197,8 @@ def upsert_job(
                 job_id, job_id_full, source, source_id, title, company,
                 location_raw, location_city, location_country, remote, url,
                 description, salary_min, salary_max, salary_currency,
-                posted_at, first_seen_at, last_seen_at, raw_payload
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                posted_at, first_seen_at, last_seen_at, raw_payload, company_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job_id,
@@ -192,6 +220,7 @@ def upsert_job(
                 timestamp,
                 timestamp,
                 raw_payload,
+                company_url,
             ),
         )
     return True
@@ -232,26 +261,49 @@ def list_jobs(
     query: str = "",
     min_relevance: int | None = None,
     source: str | None = None,
+    found_since: str | None = None,
+    view: str = "all",
+    threshold: int = 7,
     sort: str = "newest",
     limit: int = 100,
     offset: int = 0,
 ) -> tuple[list[sqlite3.Row], int]:
-    """Filtered page of jobs for browsing, plus the total match count."""
+    """Filtered page of jobs for browsing, plus the total match count.
+
+    `view` is "review" (undecided, at or above `threshold`, still open), one of
+    STATUSES, or "all". `found_since` is a UTC timestamp like `first_seen_at`.
+    """
     where: list[str] = []
     params: list[Any] = []
+    today = today_iso()
+    if view == "review":
+        where.append(
+            f"status IS NULL AND relevance >= ? AND COALESCE({_DEADLINE_SQL}, '9999') >= ?"
+        )
+        params += [threshold, today]
+    elif view in STATUSES:
+        where.append("status = ?")
+        params.append(view)
     if query:
-        where.append("(title LIKE ? OR company LIKE ? OR location_raw LIKE ?)")
+        where.append("(title LIKE ? OR company LIKE ? OR location_raw LIKE ? OR job_id = ?)")
         like = f"%{query}%"
-        params += [like, like, like]
+        params += [like, like, like, query.lower()]
     if min_relevance is not None:
         where.append("relevance >= ?")
         params.append(min_relevance)
     if source:
         where.append("source LIKE ?")
         params.append(f"{source}%")
+    if found_since:
+        where.append("first_seen_at >= ?")
+        params.append(found_since)
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
     order_sql = {
         "score": "relevance IS NULL, relevance DESC, first_seen_at DESC",
+        # Soonest first; no deadline, then already closed, at the end.
+        "closing": (
+            f"COALESCE({_DEADLINE_SQL}, '') < '{today}', {_DEADLINE_SQL} ASC, relevance DESC"
+        ),
         "company": "company COLLATE NOCASE ASC, first_seen_at DESC",
     }.get(sort, "first_seen_at DESC, relevance DESC")
 
@@ -261,6 +313,16 @@ def list_jobs(
         [*params, limit, offset],
     ).fetchall()
     return rows, int(total)
+
+
+def set_status(conn: sqlite3.Connection, job_id: str, status: str | None) -> None:
+    if status is not None and status not in STATUSES:
+        raise ValueError(f"unknown status {status!r}")
+    with conn:
+        conn.execute(
+            "UPDATE jobs SET status = ?, status_at = ? WHERE job_id = ?",
+            (status, now_iso() if status else None, job_id),
+        )
 
 
 def update_description(conn: sqlite3.Connection, job_id: str, description: str) -> None:

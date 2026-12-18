@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from jobs.config import Settings, load_companies
 from jobs.ingest import adzuna, ashby, greenhouse, jobspy_source, lever
 from jobs.ingest.base import FetchClient
-from jobs.ingest.schema import RawJob
+from jobs.ingest.schema import FetchIncomplete, RawJob
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +75,11 @@ def _run_source(result: IngestResult, source_label: str, fn: object) -> None:
     logger.info("ingest source %s: starting", source_label)
     try:
         jobs: list[RawJob] = fn()  # type: ignore[operator]
+    except FetchIncomplete as exc:
+        logger.warning("ingest source %s: incomplete: %s", source_label, exc)
+        for problem in exc.problems:
+            result.mark_degraded(problem)
+        jobs = exc.jobs
     except Exception:
         logger.exception("ingest source %s: failed, marking degraded", source_label)
         result.mark_degraded(source_label)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from jobs.ingest import ashby
 from tests.conftest import load_fixture
 from tests.ingest.conftest import FakeFetchClient
@@ -30,10 +32,10 @@ def test_fetch_hits_expected_url() -> None:
     assert client.calls == [("https://api.ashbyhq.com/posting-api/job-board/acme", None)]
 
 
-def test_fetch_degrades_to_empty_list_on_error() -> None:
+def test_fetch_error_propagates_so_the_run_marks_it_degraded() -> None:
     class BoomClient(FakeFetchClient):
         def get_json(self, *args: object, **kwargs: object) -> object:
             raise RuntimeError("boom")
 
-    jobs = ashby.fetch("Acme", "acme", client=BoomClient({}))  # type: ignore[arg-type]
-    assert jobs == []
+    with pytest.raises(RuntimeError):
+        ashby.fetch("Acme", "acme", client=BoomClient({}))  # type: ignore[arg-type]

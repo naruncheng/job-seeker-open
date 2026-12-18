@@ -6,14 +6,11 @@ https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true
 from __future__ import annotations
 
 import html
-import logging
 import re
 from typing import Any
 
 from jobs.ingest.base import FetchClient
 from jobs.ingest.schema import RawJob
-
-logger = logging.getLogger(__name__)
 
 BASE_URL = "https://boards-api.greenhouse.io/v1/boards"
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -24,9 +21,6 @@ def fetch(company_name: str, slug: str, client: FetchClient | None = None) -> li
     client = client or FetchClient()
     try:
         data = client.get_json(f"{BASE_URL}/{slug}/jobs", params={"content": "true"})
-    except Exception:
-        logger.exception("greenhouse: fetch failed for board %r", slug)
-        return []
     finally:
         if owns_client:
             client.close()

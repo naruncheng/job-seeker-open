@@ -123,10 +123,32 @@ def _factcheck_response(*quotes: str) -> SimpleNamespace:
     )
 
 
-def _ok_mapping_response() -> SimpleNamespace:
+def _ok_mapping_response(stop_reason: str = "end_turn") -> SimpleNamespace:
     return SimpleNamespace(
-        parsed_output=MAPPING, usage=SimpleNamespace(input_tokens=500, output_tokens=200)
+        parsed_output=MAPPING,
+        usage=SimpleNamespace(input_tokens=500, output_tokens=200),
+        stop_reason=stop_reason,
     )
+
+
+def test_a_cut_off_mapping_is_retried_not_used(
+    db_conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(generate_module, "load_secrets", lambda: SECRETS_WITH_KEY)
+    _setup_valid_inputs(tmp_path)
+    _insert_job(db_conn, "job1")
+
+    client = _fake_client(
+        [_ok_mapping_response(stop_reason="max_tokens"), _ok_mapping_response()],
+        [_ok_draft_response()],
+    )
+    monkeypatch.setattr(generate_module.anthropic, "Anthropic", lambda **kwargs: client)
+
+    result = generate_module.run_letter(db_conn, "job1")
+
+    assert result.generated is True
+    assert not client.messages._parse_responses  # both mapping responses consumed
 
 
 def _ok_draft_response(
@@ -239,6 +261,30 @@ def test_run_letter_fails_after_mapping_retry_exhausted(
 
     assert result.generated is False
     assert "mapping failed" in (result.skipped_reason or "")
+
+
+def test_run_letter_reports_a_rejected_key_without_retrying(
+    db_conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(generate_module, "load_secrets", lambda: SECRETS_WITH_KEY)
+    _setup_valid_inputs(tmp_path)
+    _insert_job(db_conn, "job1")
+
+    import httpx
+
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    error = anthropic.AuthenticationError(
+        "invalid x-api-key", response=httpx.Response(401, request=request), body=None
+    )
+    client = _fake_client([error, _ok_mapping_response()], [_ok_draft_response()])
+    monkeypatch.setattr(generate_module.anthropic, "Anthropic", lambda **kwargs: client)
+
+    result = generate_module.run_letter(db_conn, "job1")
+
+    assert result.generated is False
+    assert result.skipped_reason == generate_module.AUTH_FAILED
+    assert len(client.messages._parse_responses) == 1  # no second attempt
 
 
 def test_run_letter_fails_after_draft_retry_exhausted(
@@ -393,6 +439,7 @@ def _tailored_mapping_response() -> SimpleNamespace:
     return SimpleNamespace(
         parsed_output=TAILORED_MAPPING,
         usage=SimpleNamespace(input_tokens=500, output_tokens=200),
+        stop_reason="end_turn",
     )
 
 
@@ -759,3 +806,72 @@ def test_generated_letter_links_the_portfolio(
     assert _hyperlinks(result.docx_path.read_bytes()) == [
         ("https://janedoe.dev/", "janedoe.dev")
     ]
+
+
+def test_factcheck_sees_the_ad_and_the_employer_site(
+    db_conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(generate_module, "load_secrets", lambda: SECRETS_WITH_KEY)
+    _setup_valid_inputs(tmp_path)
+    _insert_job(db_conn, "job1")
+    db_conn.execute("UPDATE jobs SET company_url = 'https://acme.example'")
+    asked: list[str] = []
+
+    def fake_context(url: str) -> str:
+        asked.append(url)
+        return "Acme makes arms."
+
+    monkeypatch.setattr(generate_module, "fetch_company_context", fake_context)
+    checked: list[str] = []
+
+    class CapturingMessages(FakeMessages):
+        def parse(self, **kwargs: Any) -> Any:
+            if kwargs["output_format"] is FactCheck:
+                checked.append(kwargs["messages"][0]["content"])
+            return super().parse(**kwargs)
+
+    client = SimpleNamespace()
+    client.messages = CapturingMessages([_ok_mapping_response()], [_ok_draft_response()] * 2)
+    monkeypatch.setattr(generate_module.anthropic, "Anthropic", lambda **kwargs: client)
+
+    generate_module.run_letter(db_conn, "job1")
+
+    assert asked == ["https://acme.example"]
+    assert "Build robots. Requires 3+ years Python." in checked[0]
+    assert "Acme makes arms." in checked[0]
+
+
+def test_saving_again_keeps_the_earlier_files(tmp_path: Path) -> None:
+    job = {"job_id": "job1", "title": "Engineer", "company": "Acme"}
+    markdown, docx = generate_module.save_letter(tmp_path, job, "First version.")
+    docx.write_bytes(b"edited in Word")
+
+    generate_module.save_letter(tmp_path, job, "Second version.")
+    generate_module.save_letter(tmp_path, job, "Third version.")
+
+    assert "Third version." in markdown.read_text(encoding="utf-8")
+    previous = list((tmp_path / "previous").iterdir())
+    texts = [p.read_text(encoding="utf-8") for p in previous if p.suffix == ".md"]
+    assert len(texts) == 2
+    assert any("First version." in text for text in texts)
+    assert b"edited in Word" in [p.read_bytes() for p in previous if p.suffix == ".docx"]
+
+
+def test_docx_open_in_word_is_saved_under_another_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = {"job_id": "job1", "title": "Engineer", "company": "Acme"}
+    _, locked = generate_module.save_letter(tmp_path, job, "First.")
+    real_write = generate_module._write_docx
+
+    def write(text: str, path: Path, *args: Any) -> None:
+        if path == locked:
+            raise PermissionError
+        real_write(text, path, *args)
+
+    monkeypatch.setattr(generate_module, "_write_docx", write)
+    _, saved = generate_module.save_letter(tmp_path, job, "Second.")
+
+    assert saved.name == f"{locked.stem} (new).docx"
+    assert saved.exists()
